@@ -9,7 +9,7 @@ This prototype investigates fictional Enterprise IT alerts. It runs one local mo
 - Most rules represent checks visible in the Enterprise IT source or gateway. Entries marked `simulation` describe proposed Shield checks. The old Equipment-to-IT-Support retry story is outside this dataset. The demo rate cases concern Equipment’s own inventory action.
 - RabbitMQ carries a JSON message with a schema version and incident ID. SQLite stores the events, evidence, exact rule revisions, and reports. Test samples and expected answers stay out of the model’s context.
 
-The Investigator reads only the database records for the supplied incident. Drafts are attached to reports. Security rules stay in the seeded database under their existing versions. The Enterprise IT gateway, Shield starter, reviewer, and judge are separate from this prototype.
+The Investigator reads only the database records for the supplied incident. It asks for tool lookups in one model turn, then receives the complete available event, rule and facts for the final report. Each report lists the source records supplied to the model. Drafts are attached to reports. Security rules stay in the seeded database under their existing versions. The Enterprise IT gateway, Shield starter, reviewer, and judge are separate from this prototype.
 
 ## Local setup
 

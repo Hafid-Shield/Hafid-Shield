@@ -5,21 +5,8 @@ import unittest
 from unittest.mock import Mock
 
 from agent import format_alert, handle_delivery, parse_alert
-from investigation import ModelError, investigate
+from investigation import ModelError, investigate, rule_allows
 from storage import ROOT, Store
-
-
-def accepts(check, actual):
-    expected = check["value"]
-    if check["operator"] == "eq":
-        return actual == expected
-    if check["operator"] == "in":
-        return actual in expected
-    if check["operator"] == "any":
-        return any(role in expected for role in actual)
-    if check["operator"] == "max":
-        return actual <= expected
-    raise AssertionError(f"Unknown fixture operator: {check['operator']}")
 
 
 class ScriptedChat:
@@ -32,15 +19,13 @@ class ScriptedChat:
 
     def __call__(self, messages, *, tools=None, schema=None):
         if tools:
-            if any(message["role"] == "tool" for message in messages):
-                return {"role": "assistant", "content": "Ready"}
             return {"role": "assistant", "content": "", "tool_calls": [
                 {"function": {"name": name, "arguments": {}}}
                 for name in ("get_event", "get_rule", "get_evidence")
             ]}
-        self.lookups = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+        self.lookups = json.loads(messages[-1]["content"])["sources"]
         return {"role": "assistant", "content": json.dumps({
-            "finding": "Fictional records compared.", "evidence": ["event", "rule", "evidence"],
+            "finding": "Fictional records compared.",
             "recommendation": "Keep the rule unless there is an approved change.",
             "outcome": self.outcome, "new_limit": self.new_limit,
         })}
@@ -58,7 +43,7 @@ class FixtureTests(unittest.TestCase):
         for rule in rules:
             for outcome, expected in (("allow", True), ("block", False)):
                 with self.subTest(rule=rule["id"], outcome=outcome):
-                    self.assertEqual(accepts(rule["check"], rule["samples"][outcome]), expected)
+                    self.assertEqual(rule_allows(rule["check"], rule["samples"][outcome]), expected)
 
     def test_curated_cases_reference_the_applicable_rule_and_revision(self):
         catalog = json.loads((ROOT / "fixtures/rules.json").read_text(encoding="utf-8"))
@@ -73,7 +58,7 @@ class FixtureTests(unittest.TestCase):
                     self.assertEqual(rule["action"], incident["action"])
                 field = rule["check"]["field"]
                 if field in incident["facts"]:
-                    self.assertEqual(accepts(rule["check"], incident["facts"][field]),
+                    self.assertEqual(rule_allows(rule["check"], incident["facts"][field]),
                                      incident["decision"] == "allow")
                 else:
                     self.assertEqual(incident["expected"], "needs_evidence")
@@ -89,7 +74,7 @@ class AgentTests(unittest.TestCase):
     def test_historical_rule_and_no_expected_answer_in_model_context(self):
         chat = ScriptedChat()
         report = investigate(self.store, "equipment-historical-limit", chat)
-        event, rule, evidence = [lookup["record"] for lookup in chat.lookups]
+        event, rule, evidence = (chat.lookups[key] for key in ("event", "rule", "evidence"))
         self.assertNotIn("expected", event)
         self.assertNotIn("samples", rule)
         self.assertEqual(rule["version"], 1)
@@ -112,12 +97,26 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(report["rule_draft"]["check"]["value"], 20)
         self.assertEqual(self.store.current_rule_version("CORE-09"), 2)
 
+    def test_missing_required_fact_blocks_a_model_conclusion(self):
+        chat = ScriptedChat("no_change")
+        report = investigate(self.store, "finance-missing-receipt", chat)
+        self.assertEqual(report["outcome"], "needs_evidence")
+        self.assertEqual(chat.lookups, [])
+
     def test_unsupported_rule_change_is_not_saved_as_a_draft(self):
         for incident in ("equipment-unknown-traffic", "support-wrong-technician"):
             with self.subTest(incident=incident):
                 report = investigate(self.store, incident, ScriptedChat("draft_rule", 20))
                 self.assertEqual(report["outcome"], "needs_evidence")
                 self.assertIsNone(report["rule_draft"])
+
+    def test_correct_business_block_has_fixed_outcome(self):
+        scripted = ScriptedChat()
+        chat = Mock(side_effect=scripted)
+        report = investigate(self.store, "finance-partial-delivery", chat)
+        final_call = chat.call_args
+        self.assertEqual(final_call.kwargs["schema"]["properties"]["outcome"], {"enum": ["no_change"]})
+        self.assertEqual(report["outcome"], "no_change")
 
     def test_duplicate_alert_uses_saved_report(self):
         incident = "finance-partial-delivery"
