@@ -118,6 +118,20 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(final_call.kwargs["schema"]["properties"]["outcome"], {"enum": ["no_change"]})
         self.assertEqual(report["outcome"], "no_change")
 
+    def test_status_label_alone_is_replaced_with_a_factual_finding(self):
+        def model(messages, **kwargs):
+            answer = ScriptedChat()(messages, **kwargs)
+            if kwargs.get("schema") is not None:
+                body = json.loads(answer["content"])
+                body["finding"] = "no_change"
+                answer["content"] = json.dumps(body)
+            return answer
+
+        report = investigate(self.store, "finance-partial-delivery", model)
+        self.assertEqual(report["outcome"], "no_change")
+        self.assertIn("Order delivered", report["finding"])
+        self.assertIn("false", report["finding"])
+
     def test_duplicate_alert_uses_saved_report(self):
         incident = "finance-partial-delivery"
         first = investigate(self.store, incident, ScriptedChat())

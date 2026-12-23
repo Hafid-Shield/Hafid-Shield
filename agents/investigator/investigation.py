@@ -195,6 +195,12 @@ def investigate(store, incident_id, chat):
             report = validate_report(message.get("content"), sources)
             if not rule.get("adjustable") and report["outcome"] == "draft_rule":
                 report = limited_report("The model proposed a change to a non-adjustable rule.", sources)
+            if report["outcome"] == "no_change" and report["finding"].strip().lower() in OUTCOMES:
+                observed = json.dumps(incident["facts"][check["field"]], ensure_ascii=False)
+                report["finding"] = (
+                    f"The recorded {incident['decision']} agrees with the rule "
+                    f"\"{rule['label']}\". The recorded value was {observed}."
+                )
     draft = None
     if report["outcome"] == "draft_rule":
         draft = draft_version(store, incident, available["get_rule"][1], report["new_limit"])
