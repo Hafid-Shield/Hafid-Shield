@@ -29,13 +29,20 @@ def make_chat(provider, model, ollama_url):
     key = os.environ.get(key_name, "").strip()
     if not key:
         raise ModelError(f"Set {key_name} before running the Investigator with {provider}.")
+    if provider == "groq" and ("gsk_" in key and not key.startswith("gsk_") or any(c.isspace() for c in key)):
+        raise ModelError("Groq key includes a label or spaces. Enter only the key starting with gsk_.")
     return HostedChat(provider, url, key, model)
 
 
 def rejection_reason(error):
     # Provider messages can echo case data or generated text. Only log known labels.
     try:
-        detail = json.loads(error.read(65536))["error"]
+        raw = error.read(65536)
+        if not raw.strip():
+            return "Empty error response"
+        if raw.lstrip().startswith(b"<"):
+            return "Received a web page instead of an API error"
+        detail = json.loads(raw)["error"]
         if not isinstance(detail, dict):
             return "Invalid request"
     except (ValueError, TypeError, KeyError, OSError):
@@ -53,6 +60,20 @@ def rejection_reason(error):
     if isinstance(code, str) and code in reasons:
         return f"{reasons[code]} ({code})"
     message = str(detail.get("message", "")).lower()
+    for token, reason in (
+        ("invalid api key", "Groq rejected the API key"),
+        ("invalid_api_key", "Groq rejected the API key"),
+        ("organization", "Check organization access in the provider console"),
+        ("billing", "Check account billing status"),
+        ("verify", "Check account verification"),
+        ("restricted", "Check account restrictions"),
+        ("unsupported country", "Region unavailable"),
+        ("permission", "Check project permissions"),
+        ("decommissioned", "Model retired"),
+        ("json schema", "Invalid JSON schema"),
+    ):
+        if token in message or code == token:
+            return reason
     if "failed to call a function" in message:
         return reasons["tool_use_failed"]
     if "failed to generate json" in message:
@@ -61,7 +82,7 @@ def rejection_reason(error):
                   "tool_calls", "tools", "messages", "temperature", "model"):
         if detail.get("param") == field or field in message:
             return f"Check request field {field}"
-    return "Invalid request"
+    return "Unrecognized provider error (JSON)"
 
 
 class ProviderHTTPError(ModelError):
@@ -134,13 +155,18 @@ class HostedChat:
 
     def __call__(self, messages, *, tools=None, schema=None):
         body = {"model": self.model, "messages": wire_messages(messages), "temperature": 0}
-        if self.provider == "groq" and self.model.startswith("openai/gpt-oss-"):
-            body["reasoning_effort"] = "low"
-            body["include_reasoning"] = False
         if self.provider == "openrouter":
             body["provider"] = {"require_parameters": True}
         if tools is not None:
             body["tools"] = tools
+            # Only the initial event lookup is mandatory and takes no input.
+            if (self.provider == "groq" and len(messages) == 2 and messages[-1].get("role") == "user"
+                    and any(t["function"]["name"] == "get_event" for t in tools)):
+                body["tools"] = [{"type": "function", "function": {
+                    "name": "get_event", "description": "Read the current case.",
+                    "parameters": {"type": "object", "properties": {}},
+                }}]
+                body["tool_choice"] = "required"
         if schema is not None:
             if self.provider == "groq":
                 body["response_format"] = {"type": "json_object"}
@@ -155,7 +181,8 @@ class HostedChat:
                     "name": "investigator_output", "schema": schema, "strict": False,
                 }}
         request = Request(self.url, json.dumps(body).encode("utf-8"), {
-            "Content-Type": "application/json", "Authorization": f"Bearer {self.key}",
+            "Content-Type": "application/json", "Accept": "application/json",
+            "User-Agent": "Shield-Investigator/1.0", "Authorization": f"Bearer {self.key}",
         }, method="POST")
         try:
             with urlopen(request, timeout=120) as response:

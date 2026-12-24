@@ -28,6 +28,11 @@ class ProviderTests(unittest.TestCase):
             self.assertIn(reason, str(caught.exception))
             self.assertNotIn("private", str(caught.exception))
 
+    def test_groq_rejects_key_label_without_printing_it(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "labelgsk_private"}), self.assertRaises(ModelError) as err:
+            make_chat("groq", None, "")
+        self.assertNotIn("private", str(err.exception))
+
     def test_default_is_local_and_hosted_requires_its_own_key(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(make_chat("ollama", None, "http://localhost:11434").model, "qwen3:8b")
@@ -122,6 +127,11 @@ class ProviderTests(unittest.TestCase):
                         self.assertEqual(body["response_format"]["type"], response_format)
                     else:
                         self.assertTrue(body["tools"])
+                        if name == "groq":
+                            self.assertEqual(body["tool_choice"], "required")
+                            self.assertEqual([t["function"]["name"] for t in body["tools"]], ["get_event"])
+                            self.assertEqual(body["tools"][0]["function"]["parameters"]["properties"], {})
+                            self.assertNotIn("include_reasoning", body)
                     response = transport.return_value.__enter__.return_value
                     response.read.return_value = json.dumps({"choices": [{"message": next(replies)}]})
                     return transport.return_value
