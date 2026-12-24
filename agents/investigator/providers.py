@@ -18,6 +18,8 @@ def make_chat(provider, model, ollama_url):
         return OllamaChat(ollama_url, model or "qwen3:8b")
     if provider == "groq-first":
         primary = make_chat("groq", model, ollama_url)
+        if not os.environ.get("OPENROUTER_API_KEY", "").strip():
+            return primary
         fallback = make_chat("openrouter", None, ollama_url)
         return GroqFirstChat(primary, fallback)
     url, key_name, default_model = HOSTS[provider]

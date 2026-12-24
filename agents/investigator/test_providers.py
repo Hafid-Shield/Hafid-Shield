@@ -18,6 +18,22 @@ class ProviderTests(unittest.TestCase):
                 with self.subTest(provider=provider), self.assertRaisesRegex(ModelError, key_name):
                     make_chat(provider, None, "")
 
+    def test_groq_first_works_without_a_backup_key(self):
+        for backup in (None, "", "   "):
+            env = {"GROQ_API_KEY": "test"}
+            if backup is not None:
+                env["OPENROUTER_API_KEY"] = backup
+            with self.subTest(backup=backup), patch.dict(os.environ, env, clear=True):
+                chat = make_chat("groq-first", None, "")
+                self.assertEqual(chat.model_info["provider"], "groq")
+                with patch("providers.urlopen") as send:
+                    send.return_value.__enter__.return_value.read.return_value = (
+                        b'{"choices":[{"message":{"content":"ok"}}]}'
+                    )
+                    self.assertEqual(chat([])["content"], "ok")
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(send.call_args.args[0].host, "api.groq.com")
+
     def test_groq_first_switches_on_429_and_stays_on_openrouter(self):
         groq = Mock(side_effect=ProviderHTTPError("groq", 429))
         openrouter = Mock(return_value={"content": "report"})
