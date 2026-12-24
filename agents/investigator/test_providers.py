@@ -1,0 +1,76 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from investigation import ModelError, investigate
+from providers import make_chat, read_message, wire_messages
+from storage import ROOT, Store
+
+
+class ProviderTests(unittest.TestCase):
+    def test_default_is_local_and_hosted_requires_its_own_key(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(make_chat("ollama", None, "http://localhost:11434").model, "qwen3:8b")
+            for provider, key_name in (("groq", "GROQ_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
+                with self.subTest(provider=provider), self.assertRaisesRegex(ModelError, key_name):
+                    make_chat(provider, None, "")
+
+    def test_openrouter_rejects_paid_model(self):
+        with self.assertRaisesRegex(ModelError, ":free"):
+            make_chat("openrouter", "paid/model", "")
+
+    def test_tool_call_keeps_its_id_for_the_result(self):
+        parsed = read_message({"choices": [{"message": {"tool_calls": [{
+            "id": "call_1", "function": {"name": "get_event", "arguments": "{}"},
+        }]}}]})
+        self.assertEqual(parsed["tool_calls"][0]["function"]["arguments"], {})
+        wire = wire_messages([parsed, {"role": "tool", "tool_call_id": "call_1", "content": "{}"}])
+        self.assertEqual(wire[0]["tool_calls"][0]["function"]["arguments"], "{}")
+        self.assertEqual(wire[1]["tool_call_id"], "call_1")
+
+    def test_both_providers_run_the_existing_investigation_with_mock_http(self):
+        fixtures = json.loads((ROOT / "fixtures/integration_messages.json").read_text(encoding="utf-8"))
+        providers = (
+            ("groq", "GROQ_API_KEY", "api.groq.com", "json_object"),
+            ("openrouter", "OPENROUTER_API_KEY", "openrouter.ai", "json_schema"),
+        )
+        for name, key, host, response_format in providers:
+            with self.subTest(provider=name), TemporaryDirectory() as scratch, patch.dict(
+                os.environ, {key: "test-key"},
+            ), patch("providers.urlopen") as transport:
+                store = Store(Path(scratch) / "case.sqlite3")
+                store.initialize()
+                for fixture in fixtures[:-1]:
+                    store.put(fixture)
+                replies = iter([
+                    {"tool_calls": [{"id": "call_event", "function": {"name": "get_event", "arguments": "{}"}}]},
+                    {"content": '{"keys":["loan-request"]}'},
+                    {"content": json.dumps({"finding": "The loan exceeded the limit.",
+                                             "recommendation": "Request a shorter loan.",
+                                             "outcome": "no_change", "evidence_ids": ["loan-request"],
+                                             "draft": None})},
+                ])
+                def send(request, timeout):
+                    self.assertIn(host, request.full_url)
+                    self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+                    body = json.loads(request.data)
+                    if "response_format" in body:
+                        self.assertEqual(body["response_format"]["type"], response_format)
+                    else:
+                        self.assertTrue(body["tools"])
+                    response = transport.return_value.__enter__.return_value
+                    response.read.return_value = json.dumps({"choices": [{"message": next(replies)}]})
+                    return transport.return_value
+                transport.side_effect = send
+                report = investigate(store, fixtures[-1]["scope"], "loan-042", 1, make_chat(name, None, ""))
+                self.assertEqual(report["model"]["provider"], name)
+                self.assertEqual(report["evidence_ids"], ["loan-request"])
+                self.assertEqual(report["rules_examined"], ["loan-term@2", "membership-current@1"])
+                self.assertEqual(transport.call_count, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

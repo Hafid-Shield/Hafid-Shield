@@ -1,0 +1,98 @@
+"""Hosted model clients for the Investigator's existing tool loop."""
+import json
+import os
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from investigation import ModelError, OllamaChat
+
+HOSTS = {
+    "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY", "openai/gpt-oss-20b"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", "openrouter/free"),
+}
+PROVIDERS = ("ollama", *HOSTS)
+
+
+def make_chat(provider, model, ollama_url):
+    if provider == "ollama":
+        return OllamaChat(ollama_url, model or "qwen3:8b")
+    url, key_name, default_model = HOSTS[provider]
+    model = model or default_model
+    if provider == "openrouter" and model != "openrouter/free" and not model.endswith(":free"):
+        raise ModelError("Use openrouter/free or a model ID ending in :free for OpenRouter.")
+    key = os.environ.get(key_name, "").strip()
+    if not key:
+        raise ModelError(f"Set {key_name} before running the Investigator with {provider}.")
+    return HostedChat(provider, url, key, model)
+
+
+def wire_messages(messages):
+    result = []
+    for message in messages:
+        role = message["role"]
+        entry = {"role": role, "content": message.get("content")}
+        if message.get("tool_calls"):
+            entry["tool_calls"] = [
+                {"id": call["id"], "type": "function", "function": {
+                    "name": call["function"]["name"],
+                    "arguments": json.dumps(call["function"]["arguments"]),
+                }}
+                for call in message["tool_calls"]
+            ]
+        if role == "tool":
+            entry["tool_call_id"] = message["tool_call_id"]
+        result.append(entry)
+    return result
+
+
+def read_message(payload):
+    message = payload["choices"][0]["message"]
+    if not isinstance(message, dict):
+        raise ValueError("Invalid chat message.")
+    calls = []
+    for call in message.get("tool_calls") or []:
+        function = call["function"]
+        try:
+            arguments = json.loads(function["arguments"])
+        except (ValueError, TypeError):
+            arguments = None
+        calls.append({"id": call["id"], "function": {"name": function["name"], "arguments": arguments}})
+    return {"role": "assistant", "content": message.get("content"), "tool_calls": calls}
+
+
+class HostedChat:
+    def __init__(self, provider, url, key, model):
+        self.provider = provider
+        self.url = url
+        self.key = key
+        self.model = model
+        self.model_info = {"provider": provider, "name": model}
+
+    def __call__(self, messages, *, tools=None, schema=None):
+        body = {"model": self.model, "messages": wire_messages(messages), "temperature": 0}
+        if self.provider == "groq" and self.model.startswith("openai/gpt-oss-"):
+            body["reasoning_effort"] = "low"
+            body["include_reasoning"] = False
+        if self.provider == "openrouter":
+            body["provider"] = {"require_parameters": True}
+        if tools is not None:
+            body["tools"] = tools
+        if schema is not None:
+            if self.provider == "groq":
+                body["response_format"] = {"type": "json_object"}
+                body["messages"].insert(0, {"role": "system", "content":
+                    "Return a JSON object matching this schema: " + json.dumps(schema)})
+            else:
+                body["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": "investigator_output", "schema": schema, "strict": False,
+                }}
+        request = Request(self.url, json.dumps(body).encode("utf-8"), {
+            "Content-Type": "application/json", "Authorization": f"Bearer {self.key}",
+        }, method="POST")
+        try:
+            with urlopen(request, timeout=120) as response:
+                return read_message(json.load(response))
+        except HTTPError as error:
+            raise ModelError(f"{self.provider} returned HTTP {error.code}.") from error
+        except (URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as error:
+            raise ModelError(f"Could not obtain a valid response from {self.provider}.") from error

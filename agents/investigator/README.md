@@ -135,6 +135,36 @@ For continuous work, run `agent.py worker` without `--once`. If the case or a ru
 
 For a different broker, set `INVESTIGATOR_AMQP_URL` in the publisher and worker environments. Configure credentials and queue permissions for the shared broker. The included Compose setup binds to your PC and is intended for local work. The Java Shield team still needs to connect its own publisher to this format.
 
+## Switch between Ollama, Groq, and OpenRouter
+
+The Investigator uses Ollama unless you select a different provider. Groq and OpenRouter run the model on their servers. Start with the fictional cases below. An investigation sends its selected case records to the provider you choose.
+
+From the Investigator folder, pick one provider in PowerShell. Enter its API key when asked. The command hides the key while you type and keeps it in this terminal session.
+
+**Groq** uses `openai/gpt-oss-20b` by default. [Create a Groq key](https://console.groq.com/keys)
+
+```powershell
+$env:GROQ_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Groq API key' -AsSecureString)).Password
+$investigatorProvider = 'groq'
+```
+
+**OpenRouter** uses `openrouter/free` by default. It only accepts the free router or model IDs ending in `:free`. [Create an OpenRouter key](https://openrouter.ai/settings/keys)
+
+```powershell
+$env:OPENROUTER_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'OpenRouter API key' -AsSecureString)).Password
+$investigatorProvider = 'openrouter'
+```
+
+Run the same case with the provider you selected. Use a fresh database each time you compare models. An existing database can return an earlier report for the same case revision.
+
+```powershell
+$investigatorDb = ".\runtime\$investigatorProvider-$(Get-Date -Format 'yyyyMMdd-HHmmss').sqlite3"
+.\.venv\Scripts\python.exe agent.py --database $investigatorDb seed
+.\.venv\Scripts\python.exe agent.py --database $investigatorDb --provider $investigatorProvider direct finance-partial-delivery
+```
+
+Look for the `model` field in the report to confirm the selected provider. To use RabbitMQ, pass the same `--provider` option to `worker --once`. Return to local mode with `--provider ollama`.
+
 ## Check the automated tests
 
 ```powershell

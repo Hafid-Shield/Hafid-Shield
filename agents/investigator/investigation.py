@@ -67,6 +67,7 @@ class OllamaChat:
     def __init__(self, url, model, timeout=240):
         self.url = url.rstrip("/") + "/api/chat"
         self.model = model
+        self.model_info = {"provider": "ollama", "name": model}
         self.timeout = timeout
 
     def __call__(self, messages, *, tools=None, schema=None):
@@ -177,7 +178,10 @@ def read_with_tools(chat, records):
             name, result, size = item
             safe_message["tool_calls"].append(call)
             space -= size
-            messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result)})
+            reply = {"role": "tool", "tool_name": name, "content": json.dumps(result)}
+            if "id" in call:
+                reply["tool_call_id"] = call["id"]
+            messages.append(reply)
         remaining -= len(calls)
         if not remaining or (
             seen.get("get_event") and seen.get("get_rules", {}).keys() == records["get_rules"].keys()
@@ -313,6 +317,9 @@ def investigate(store, scope, incident_id, revision, chat):
             )
             finding += f" Rules recorded as causing the block: {names}."
         report["finding"] = finding
+    model_info = getattr(chat, "model_info", None)
+    if isinstance(model_info, dict):
+        report["model"] = model_info
     return store.save_report(scope, incident_id, revision, {
         "scope": scope, "incident_id": incident_id, "revision": revision,
         "recorded_decision": event["decision"], "decisive_rules": decisive,

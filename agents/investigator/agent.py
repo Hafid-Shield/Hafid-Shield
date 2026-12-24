@@ -9,7 +9,8 @@ import sys
 import time
 
 from contract import ContractError, alert_message, parse_message, validate_scope
-from investigation import ModelError, OllamaChat, investigate
+from investigation import ModelError, investigate
+from providers import PROVIDERS, make_chat
 from storage import ROOT, MissingRecord, Store
 
 QUEUE = "shield.investigator.v2"
@@ -127,7 +128,9 @@ def main():
         os.environ.get("INVESTIGATOR_DB", str(ROOT / "runtime/investigator.sqlite3"))))
     parser.add_argument("--broker", default=os.environ.get("INVESTIGATOR_AMQP_URL", DEFAULT_BROKER))
     parser.add_argument("--ollama", default=os.environ.get("INVESTIGATOR_OLLAMA_URL", "http://127.0.0.1:11434"))
-    parser.add_argument("--model", default=os.environ.get("INVESTIGATOR_MODEL", "qwen3:8b"))
+    parser.add_argument("--provider", choices=PROVIDERS,
+                        default=os.environ.get("INVESTIGATOR_PROVIDER", "ollama"))
+    parser.add_argument("--model", default=os.environ.get("INVESTIGATOR_MODEL"))
     parser.add_argument("--application", default="enterprise-it")
     parser.add_argument("--company", default="novalume")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -139,7 +142,7 @@ def main():
         commands.add_parser(name, help=help_text).add_argument("path", type=Path)
     for name, help_text in (
         ("publish", "Send a stored case alert to RabbitMQ."),
-        ("direct", "Investigate a stored case directly through Ollama."),
+        ("direct", "Investigate a stored case directly with the selected model."),
         ("report", "Print a saved report for a case revision."),
     ):
         command = commands.add_parser(name, help=help_text)
@@ -152,7 +155,10 @@ def main():
     try:
         validate_scope(scope)
         store.initialize()
-        chat = OllamaChat(args.ollama, args.model)
+        if args.provider not in PROVIDERS:
+            raise ValueError("Select ollama, groq, or openrouter as the model provider.")
+        if args.command in ("worker", "direct"):
+            chat = make_chat(args.provider, args.model, args.ollama)
         if args.command == "seed":
             from sample_data import fixture_messages
             messages = list(fixture_messages())
