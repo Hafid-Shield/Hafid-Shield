@@ -155,6 +155,8 @@ $env:OPENROUTER_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Op
 $investigatorProvider = 'openrouter'
 ```
 
+**Automatic switch:** Enter both keys using the two commands above, then set `$investigatorProvider = 'groq-first'`. This starts with Groq. If Groq returns HTTP 429 (a usage limit), the Investigator retries that request using `openrouter/free` and keeps using OpenRouter until you restart the worker or start a new direct run. Other errors, such as an invalid key, are reported as errors.
+
 Run the same case with the provider you selected. Use a fresh database each time you compare models. An existing database can return an earlier report for the same case revision.
 
 ```powershell

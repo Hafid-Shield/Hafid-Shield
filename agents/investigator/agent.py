@@ -156,7 +156,7 @@ def main():
         validate_scope(scope)
         store.initialize()
         if args.provider not in PROVIDERS:
-            raise ValueError("Select ollama, groq, or openrouter as the model provider.")
+            raise ValueError("Select one of these model providers: " + ", ".join(PROVIDERS))
         if args.command in ("worker", "direct"):
             chat = make_chat(args.provider, args.model, args.ollama)
         if args.command == "seed":

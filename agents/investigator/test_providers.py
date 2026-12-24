@@ -3,10 +3,10 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from investigation import ModelError, investigate
-from providers import make_chat, read_message, wire_messages
+from providers import GroqFirstChat, ProviderHTTPError, make_chat, read_message, wire_messages
 from storage import ROOT, Store
 
 
@@ -17,6 +17,31 @@ class ProviderTests(unittest.TestCase):
             for provider, key_name in (("groq", "GROQ_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
                 with self.subTest(provider=provider), self.assertRaisesRegex(ModelError, key_name):
                     make_chat(provider, None, "")
+
+    def test_groq_first_switches_on_429_and_stays_on_openrouter(self):
+        groq = Mock(side_effect=ProviderHTTPError("groq", 429))
+        openrouter = Mock(return_value={"content": "report"})
+        switch = GroqFirstChat(groq, openrouter)
+        messages = [{"role": "user", "content": "test"}]
+        self.assertEqual(switch(messages), {"content": "report"})
+        self.assertEqual(switch(messages), {"content": "report"})
+        groq.assert_called_once()
+        self.assertEqual(openrouter.call_count, 2)
+        self.assertIs(switch.model_info, openrouter.model_info)
+
+    def test_groq_first_does_not_hide_an_invalid_key(self):
+        groq = Mock(side_effect=ProviderHTTPError("groq", 401))
+        openrouter = Mock()
+        with self.assertRaises(ProviderHTTPError):
+            GroqFirstChat(groq, openrouter)([])
+        openrouter.assert_not_called()
+
+    def test_groq_first_builds_both_clients_with_their_own_keys(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "groq-test", "OPENROUTER_API_KEY": "router-test"}, clear=True):
+            switch = make_chat("groq-first", None, "")
+            self.assertEqual(switch.primary.key, "groq-test")
+            self.assertEqual(switch.fallback.key, "router-test")
+            self.assertEqual(switch.fallback.model, "openrouter/free")
 
     def test_openrouter_rejects_paid_model(self):
         with self.assertRaisesRegex(ModelError, ":free"):

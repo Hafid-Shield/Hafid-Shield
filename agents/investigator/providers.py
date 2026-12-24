@@ -10,12 +10,16 @@ HOSTS = {
     "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY", "openai/gpt-oss-20b"),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", "openrouter/free"),
 }
-PROVIDERS = ("ollama", *HOSTS)
+PROVIDERS = ("ollama", *HOSTS, "groq-first")
 
 
 def make_chat(provider, model, ollama_url):
     if provider == "ollama":
         return OllamaChat(ollama_url, model or "qwen3:8b")
+    if provider == "groq-first":
+        primary = make_chat("groq", model, ollama_url)
+        fallback = make_chat("openrouter", None, ollama_url)
+        return GroqFirstChat(primary, fallback)
     url, key_name, default_model = HOSTS[provider]
     model = model or default_model
     if provider == "openrouter" and model != "openrouter/free" and not model.endswith(":free"):
@@ -24,6 +28,32 @@ def make_chat(provider, model, ollama_url):
     if not key:
         raise ModelError(f"Set {key_name} before running the Investigator with {provider}.")
     return HostedChat(provider, url, key, model)
+
+
+class ProviderHTTPError(ModelError):
+    def __init__(self, provider, status):
+        super().__init__(f"{provider} returned HTTP {status}.")
+        self.status = status
+
+
+class GroqFirstChat:
+    def __init__(self, primary, fallback):
+        self.primary = primary
+        self.fallback = fallback
+        self.active = primary
+
+    @property
+    def model_info(self):
+        return self.active.model_info
+
+    def __call__(self, messages, *, tools=None, schema=None):
+        try:
+            return self.active(messages, tools=tools, schema=schema)
+        except ProviderHTTPError as error:
+            if self.active is not self.primary or error.status != 429:
+                raise
+            self.active = self.fallback
+            return self.active(messages, tools=tools, schema=schema)
 
 
 def wire_messages(messages):
@@ -93,6 +123,6 @@ class HostedChat:
             with urlopen(request, timeout=120) as response:
                 return read_message(json.load(response))
         except HTTPError as error:
-            raise ModelError(f"{self.provider} returned HTTP {error.code}.") from error
+            raise ProviderHTTPError(self.provider, error.code) from error
         except (URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as error:
             raise ModelError(f"Could not obtain a valid response from {self.provider}.") from error
