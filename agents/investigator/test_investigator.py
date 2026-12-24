@@ -1,166 +1,215 @@
+"""Regression checks for the same contract used by the worker."""
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 from pathlib import Path
-import tempfile
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from agent import format_alert, handle_delivery, parse_alert
-from investigation import ModelError, investigate, rule_allows
-from storage import ROOT, Store
+from agent import FAILED_QUEUE, MAX_RETRIES, RETRY_QUEUE, handle_delivery
+from contract import ContractError, alert_message, parse_message, validate_message
+from investigation import ModelError, investigate
+from sample_data import fixture_messages
+from storage import ROOT, MissingRecord, Store
+
+SCOPE = {"application": "equipment-workshop", "company": "north-campus"}
+OTHER = {"application": "equipment-workshop", "company": "south-campus"}
+
+
+def workshop_messages():
+    return json.loads((ROOT / "fixtures/integration_messages.json").read_text(encoding="utf-8"))
+
+
+def tool(name, **args):
+    return {"function": {"name": name, "arguments": args}}
 
 
 class ScriptedChat:
-    """Exercises the tool loop and report contract without making model-quality claims."""
-
-    def __init__(self, outcome="no_change", new_limit=None):
+    def __init__(self, evidence=("loan-request",), outcome="no_change", draft=None):
+        self.evidence = evidence
         self.outcome = outcome
-        self.new_limit = new_limit
-        self.lookups = []
+        self.draft = draft
+        self.records = None
+        self.plan = [
+            [tool("get_event"), tool("get_rules")],
+            [tool("get_evidence", keys=list(evidence))] if evidence else [],
+        ]
 
     def __call__(self, messages, *, tools=None, schema=None):
         if tools:
-            return {"role": "assistant", "content": "", "tool_calls": [
-                {"function": {"name": name, "arguments": {}}}
-                for name in ("get_event", "get_rule", "get_evidence")
-            ]}
-        self.lookups = json.loads(messages[-1]["content"])["sources"]
+            calls = self.plan.pop(0) if self.plan else []
+            return {"role": "assistant", "content": "", "tool_calls": calls}
+        self.records = json.loads(messages[-1]["content"])["requested_records"]
         return {"role": "assistant", "content": json.dumps({
-            "finding": "Fictional records compared.",
-            "recommendation": "Keep the rule unless there is an approved change.",
-            "outcome": self.outcome, "new_limit": self.new_limit,
+            "finding": "The records explain the decision.",
+            "recommendation": "Review the relevant case facts.",
+            "outcome": self.outcome,
+            "evidence_ids": list(self.evidence),
+            "draft": self.draft,
         })}
 
 
-class FixtureTests(unittest.TestCase):
-    def test_allowed_and_blocked_samples_for_sixty_rules(self):
+class InputTests(unittest.TestCase):
+    def test_original_sixty_rules_keep_both_samples(self):
         catalog = json.loads((ROOT / "fixtures/rules.json").read_text(encoding="utf-8"))
         rules = catalog["rules"]
         self.assertEqual(len(rules), 60)
         self.assertEqual(len({rule["id"] for rule in rules}), 60)
         self.assertEqual(sum(rule["service"] == "*" for rule in rules), 10)
-        service_names = {rule["service"] for rule in rules} - {"*"}
-        self.assertEqual(len(service_names), 10)
+        self.assertEqual(len({rule["service"] for rule in rules} - {"*"}), 10)
         for rule in rules:
-            for outcome, expected in (("allow", True), ("block", False)):
-                with self.subTest(rule=rule["id"], outcome=outcome):
-                    self.assertEqual(rule_allows(rule["check"], rule["samples"][outcome]), expected)
+            for outcome, result in (("allow", True), ("block", False)):
+                with self.subTest(rule=rule["id"], sample=outcome):
+                    check = rule["check"]
+                    actual, expected = rule["samples"][outcome], check["value"]
+                    comparison = {
+                        "eq": lambda: actual == expected,
+                        "in": lambda: actual in expected,
+                        "any": lambda: any(value in expected for value in actual),
+                        "max": lambda: actual <= expected,
+                    }[check["operator"]]
+                    self.assertEqual(comparison(), result)
 
-    def test_curated_cases_reference_the_applicable_rule_and_revision(self):
-        catalog = json.loads((ROOT / "fixtures/rules.json").read_text(encoding="utf-8"))
-        rules = {(r["id"], r["version"]): r for r in catalog["rules"] + catalog["historical_revisions"]}
-        incidents = json.loads((ROOT / "fixtures/incidents.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(incidents), len({item["id"] for item in incidents}))
-        for incident in incidents:
-            with self.subTest(incident=incident["id"]):
-                rule = rules[incident["rule"], incident["version"]]
-                self.assertIn(rule["service"], ("*", incident["service"]))
-                if rule["service"] != "*":
-                    self.assertEqual(rule["action"], incident["action"])
-                field = rule["check"]["field"]
-                if field in incident["facts"]:
-                    self.assertEqual(rule_allows(rule["check"], incident["facts"][field]),
-                                     incident["decision"] == "allow")
-                else:
-                    self.assertEqual(incident["expected"], "needs_evidence")
+    def test_original_cases_import_without_sending_test_expectations(self):
+        inputs = list(fixture_messages())
+        self.assertEqual(len([m for m in inputs if m["type"] == "rule"]), 61)
+        cases = [m for m in inputs if m["type"] == "case"]
+        self.assertEqual(len(cases), 13)
+        for message in inputs:
+            validate_message(message)
+        for message in cases:
+            self.assertNotIn("expected", message["case"])
+            self.assertNotIn("expected_patch", message["case"])
+
+    def test_contract_rejects_duplicate_evidence_and_boolean_version(self):
+        case = workshop_messages()[3]
+        case["case"]["evidence"].append(case["case"]["evidence"][0])
+        with self.assertRaises(ContractError):
+            validate_message(case)
+        with self.assertRaises(ContractError):
+            alert_message(SCOPE, "loan-042", True)
+
+    def test_alert_contract_round_trip(self):
+        alert = alert_message(SCOPE, "loan-042", 1)
+        self.assertEqual(parse_message(json.dumps(alert).encode()), alert)
 
 
-class AgentTests(unittest.TestCase):
+class StoreTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
+        scratch = TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.store = Store(Path(scratch.name) / "test.sqlite3")
+        self.store = Store(Path(scratch.name) / "investigator.sqlite3")
         self.store.initialize()
 
-    def test_historical_rule_and_no_expected_answer_in_model_context(self):
+    def load_workshop(self):
+        for message in workshop_messages()[:-1]:
+            self.store.put(message)
+
+    def test_empty_database_accepts_new_case_without_loading_samples(self):
+        with self.assertRaises(MissingRecord):
+            self.store.record("case", {"application": "enterprise-it", "company": "novalume"},
+                              "finance-partial-delivery", 1)
+        self.load_workshop()
         chat = ScriptedChat()
-        report = investigate(self.store, "equipment-historical-limit", chat)
-        event, rule, evidence = (chat.lookups[key] for key in ("event", "rule", "evidence"))
-        self.assertNotIn("expected", event)
-        self.assertNotIn("samples", rule)
-        self.assertEqual(rule["version"], 1)
-        self.assertEqual(self.store.current_rule_version(rule["id"]), 2)
-        self.assertEqual(evidence["requests_in_60s"], 18)
-        self.assertEqual(report["outcome"], "no_change")
+        report = investigate(self.store, SCOPE, "loan-042", 1, chat)
+        self.assertEqual(report["rules_examined"], ["loan-term@2", "membership-current@1"])
+        self.assertEqual(report["decisive_rules"][0]["rule_id"], "loan-term")
+        self.assertEqual(report["evidence_ids"], ["loan-request"])
+        self.assertEqual(chat.records["get_rules"]["loan-term@2"]["parameters"]["maximum_days"], 5)
+        self.assertEqual(self.store.latest("rule", SCOPE, "loan-term"), 3)
 
-    def test_rule_lookup_keeps_exact_revision_and_action(self):
-        incident = self.store.incident("support-wrong-technician")
-        self.assertIsNotNone(self.store.rule(incident))
-        self.assertIsNone(self.store.rule({**incident, "version": 999}))
-        self.assertIsNone(self.store.rule({**incident, "action": "support.assign-technician"}))
+    def test_tool_selection_controls_model_context(self):
+        self.load_workshop()
+        chat = ScriptedChat()
+        chat.plan[1] = [
+            tool("get_evidence", keys=["some-other-case"]),
+            tool("get_evidence", keys=["loan-request"]),
+        ]
+        investigate(self.store, SCOPE, "loan-042", 1, chat)
+        self.assertEqual(list(chat.records["get_evidence"]), ["loan-request"])
 
-    def test_draft_is_saved_without_replacing_existing_rule(self):
-        incident = "equipment-configured-limit-too-low"
-        report = investigate(self.store, incident, ScriptedChat("draft_rule", 20))
-        self.assertEqual(report["outcome"], "draft_rule")
-        self.assertEqual(report["rule_draft"]["base_version"], 2)
-        self.assertEqual(report["rule_draft"]["version"], 3)
-        self.assertEqual(report["rule_draft"]["check"]["value"], 20)
-        self.assertEqual(self.store.current_rule_version("CORE-09"), 2)
-
-    def test_missing_required_fact_blocks_a_model_conclusion(self):
-        chat = ScriptedChat("no_change")
-        report = investigate(self.store, "finance-missing-receipt", chat)
+    def test_model_cannot_cite_unread_evidence(self):
+        self.load_workshop()
+        chat = ScriptedChat(evidence=("membership-record",))
+        chat.plan[1] = [tool("get_evidence", keys=["loan-request"])]
+        report = investigate(self.store, SCOPE, "loan-042", 1, chat)
         self.assertEqual(report["outcome"], "needs_evidence")
-        self.assertEqual(chat.lookups, [])
+        self.assertEqual(report["evidence_ids"], [])
 
-    def test_unsupported_rule_change_is_not_saved_as_a_draft(self):
-        for incident in ("equipment-unknown-traffic", "support-wrong-technician"):
-            with self.subTest(incident=incident):
-                report = investigate(self.store, incident, ScriptedChat("draft_rule", 20))
-                self.assertEqual(report["outcome"], "needs_evidence")
-                self.assertIsNone(report["rule_draft"])
+    def test_scope_and_immutable_revision_cannot_cross(self):
+        self.load_workshop()
+        rule = workshop_messages()[0]
+        self.store.put(rule)
+        with self.assertRaises(MissingRecord):
+            self.store.record("rule", OTHER, "loan-term", 2)
+        rule["rule"]["parameters"]["maximum_days"] = 80
+        with self.assertRaises(ContractError):
+            self.store.put(rule)
+        self.assertEqual(self.store.record("rule", SCOPE, "loan-term", 2)["parameters"]["maximum_days"], 5)
 
-    def test_correct_business_block_has_fixed_outcome(self):
-        scripted = ScriptedChat()
-        chat = Mock(side_effect=scripted)
-        report = investigate(self.store, "finance-partial-delivery", chat)
-        final_call = chat.call_args
-        self.assertEqual(final_call.kwargs["schema"]["properties"]["outcome"], {"enum": ["no_change"]})
+    def test_new_case_revision_gets_fresh_report(self):
+        self.load_workshop()
+        old_report = investigate(self.store, SCOPE, "loan-042", 1, ScriptedChat())
+        case = workshop_messages()[3]
+        case["case"]["revision"] = 2
+        case["case"]["evidence"].append({"id": "late-receipt", "data": {"observed_days": 8}})
+        self.store.put(case)
+        chat = ScriptedChat(evidence=("late-receipt",), outcome="recommendation")
+        result = investigate(self.store, SCOPE, "loan-042", 2, chat)
+        self.assertEqual(result["evidence_ids"], ["late-receipt"])
+        self.assertEqual(result["revision"], 2)
+        self.assertEqual(self.store.report(SCOPE, "loan-042", 1), old_report)
+        unused_model = Mock(side_effect=AssertionError("duplicate alert re-ran the model"))
+        self.assertEqual(investigate(self.store, SCOPE, "loan-042", 2, unused_model), result)
+
+    def test_can_draft_generic_parameter_and_preserve_current_rule(self):
+        self.load_workshop()
+        case = workshop_messages()[3]
+        case["case"]["revision"] = 2
+        case["case"]["evaluations"][1]["version"] = 3
+        self.store.put(case)
+        proposal = {"rule_id": "loan-term", "base_version": 3, "changes": {"maximum_days": 9}}
+        result = investigate(self.store, SCOPE, "loan-042", 2, ScriptedChat(outcome="draft_rule", draft=proposal))
+        self.assertEqual(result["rule_draft"]["version"], 4)
+        self.assertEqual(result["rule_draft"]["parameters"]["maximum_days"], 9)
+        self.assertEqual(self.store.latest("rule", SCOPE, "loan-term"), 3)
+
+    def test_rejects_stale_or_unapproved_patch(self):
+        self.load_workshop()
+        proposal = {"rule_id": "loan-term", "base_version": 2, "changes": {"maximum_days": 9}}
+        result = investigate(self.store, SCOPE, "loan-042", 1, ScriptedChat(outcome="draft_rule", draft=proposal))
+        self.assertEqual(result["outcome"], "needs_evidence")
+        self.assertIsNone(result["rule_draft"])
+
+    def test_missing_case_retries_then_can_complete_after_intake(self):
+        channel, pika = Mock(), Mock()
+        message = workshop_messages()[-1]
+        body = json.dumps(message).encode()
+        with redirect_stderr(StringIO()):
+            self.assertIsNone(handle_delivery(channel, pika, 4, None, body, self.store, ScriptedChat()))
+        self.assertEqual(channel.mock_calls[0].kwargs["routing_key"], RETRY_QUEUE)
+        channel.basic_ack.assert_called_once_with(4)
+        for index, record in enumerate(workshop_messages()[:-1], start=5):
+            handle_delivery(channel, pika, index, None, json.dumps(record).encode(), self.store, ScriptedChat())
+        report = handle_delivery(channel, pika, 9, SimpleNamespace(headers={"investigator_attempt": 1}),
+                                 body, self.store, ScriptedChat())
         self.assertEqual(report["outcome"], "no_change")
 
-    def test_status_label_alone_is_replaced_with_a_factual_finding(self):
-        def model(messages, **kwargs):
-            answer = ScriptedChat()(messages, **kwargs)
-            if kwargs.get("schema") is not None:
-                body = json.loads(answer["content"])
-                body["finding"] = "no_change"
-                answer["content"] = json.dumps(body)
-            return answer
-
-        report = investigate(self.store, "finance-partial-delivery", model)
-        self.assertEqual(report["outcome"], "no_change")
-        self.assertIn("Order delivered", report["finding"])
-        self.assertIn("false", report["finding"])
-
-    def test_duplicate_alert_uses_saved_report(self):
-        incident = "finance-partial-delivery"
-        first = investigate(self.store, incident, ScriptedChat())
-        chat = Mock(side_effect=AssertionError("duplicate queried the model"))
-        self.assertEqual(investigate(self.store, incident, chat), first)
-
-    def test_worker_acknowledges_only_after_report_is_saved(self):
-        incident = "equipment-already-assigned"
-        channel = Mock()
-        channel.basic_ack.side_effect = lambda tag: self.assertIsNotNone(self.store.report(incident))
-        handle_delivery(channel, 42, format_alert(incident), self.store, ScriptedChat())
-        channel.basic_ack.assert_called_once_with(42)
-        channel.basic_nack.assert_not_called()
-
-    def test_bad_alert_is_rejected_and_model_failure_is_requeued(self):
-        channel = Mock()
-        self.assertIsNone(handle_delivery(channel, 1, b"[]", self.store, ScriptedChat()))
-        channel.basic_nack.assert_called_once_with(1, requeue=False)
-        channel.reset_mock()
-        chat = Mock(side_effect=ModelError("offline"))
-        with self.assertRaises(RuntimeError):
-            handle_delivery(channel, 2, format_alert("finance-partial-delivery"), self.store, chat)
-        channel.basic_nack.assert_called_once_with(2, requeue=True)
-        self.assertIsNone(self.store.report("finance-partial-delivery"))
-
-    def test_alert_contract(self):
-        self.assertEqual(parse_alert(format_alert("finance-partial-delivery")), "finance-partial-delivery")
-        with self.assertRaises(ValueError):
-            parse_alert(b'{"schema_version":true,"incident_id":"test"}')
+    def test_model_failure_retries_and_retry_limit_rejects(self):
+        self.load_workshop()
+        channel, pika = Mock(), Mock()
+        model = Mock(side_effect=ModelError("offline"))
+        body = json.dumps(workshop_messages()[-1]).encode()
+        with redirect_stderr(StringIO()):
+            self.assertIsNone(handle_delivery(channel, pika, 1, None, body, self.store, model))
+            self.assertIsNone(handle_delivery(channel, pika, 2,
+                                              SimpleNamespace(headers={"investigator_attempt": MAX_RETRIES}),
+                                              body, self.store, model))
+        channel.basic_ack.assert_called_once_with(1)
+        channel.basic_nack.assert_called_once_with(2, requeue=False)
+        self.assertIsNone(self.store.report(SCOPE, "loan-042", 1))
 
 
 if __name__ == "__main__":

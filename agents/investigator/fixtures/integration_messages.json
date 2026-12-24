@@ -1,0 +1,115 @@
+[
+  {
+    "schema_version": 2,
+    "type": "rule",
+    "scope": {
+      "application": "equipment-workshop",
+      "company": "north-campus"
+    },
+    "rule": {
+      "id": "loan-term",
+      "version": 2,
+      "title": "Equipment loan duration",
+      "definition": {
+        "description": "Loan requests must fit the allowed number of days."
+      },
+      "parameters": {
+        "maximum_days": 5
+      },
+      "editable": [
+        "maximum_days"
+      ]
+    }
+  },
+  {
+    "schema_version": 2,
+    "type": "rule",
+    "scope": {
+      "application": "equipment-workshop",
+      "company": "north-campus"
+    },
+    "rule": {
+      "id": "loan-term",
+      "version": 3,
+      "title": "Equipment loan duration",
+      "definition": {
+        "description": "Loan requests must fit the allowed number of days."
+      },
+      "parameters": {
+        "maximum_days": 7
+      },
+      "editable": [
+        "maximum_days"
+      ]
+    }
+  },
+  {
+    "schema_version": 2,
+    "type": "rule",
+    "scope": {
+      "application": "equipment-workshop",
+      "company": "north-campus"
+    },
+    "rule": {
+      "id": "membership-current",
+      "version": 1,
+      "title": "Borrower membership",
+      "definition": {
+        "description": "Borrowers need an active workshop membership."
+      }
+    }
+  },
+  {
+    "schema_version": 2,
+    "type": "case",
+    "scope": {
+      "application": "equipment-workshop",
+      "company": "north-campus"
+    },
+    "case": {
+      "id": "loan-042",
+      "revision": 1,
+      "service": "equipment-loans",
+      "action": "loan.request",
+      "decision": "block",
+      "summary": "An active member requested an eight-day loan. The selected loan-term rule version allowed five days.",
+      "evaluations": [
+        {
+          "rule_id": "membership-current",
+          "version": 1,
+          "result": "allow"
+        },
+        {
+          "rule_id": "loan-term",
+          "version": 2,
+          "result": "block",
+          "decisive": true
+        }
+      ],
+      "evidence": [
+        {
+          "id": "loan-request",
+          "data": {
+            "requested_days": 8
+          }
+        },
+        {
+          "id": "membership-record",
+          "data": {
+            "active": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "schema_version": 2,
+    "type": "alert",
+    "scope": {
+      "application": "equipment-workshop",
+      "company": "north-campus"
+    },
+    "incident_id": "loan-042",
+    "revision": 1
+  }
+]
