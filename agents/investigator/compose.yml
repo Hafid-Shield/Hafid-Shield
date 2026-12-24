@@ -1,0 +1,20 @@
+name: shield-investigator
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.2
+    ports:
+      - "127.0.0.1:${INVESTIGATOR_RABBITMQ_PORT:-5673}:5672"
+    environment:
+      RABBITMQ_DEFAULT_USER: investigator
+      RABBITMQ_DEFAULT_PASS: "${INVESTIGATOR_RABBITMQ_PASSWORD:-local-demo}"
+    volumes:
+      - broker-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  broker-data:
