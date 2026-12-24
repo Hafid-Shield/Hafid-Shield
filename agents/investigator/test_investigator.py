@@ -29,11 +29,12 @@ def tool(name, **args):
 class ScriptedChat:
     def __init__(self, evidence=("loan-request",), outcome="no_change", draft=None):
         self.evidence = evidence
+        self.selection = list(evidence)
         self.outcome = outcome
         self.draft = draft
         self.records = None
         self.plan = [
-            [tool("get_event"), tool("get_rules")],
+            [tool("get_event")],
             [tool("get_evidence", keys=list(evidence))] if evidence else [],
         ]
 
@@ -41,6 +42,8 @@ class ScriptedChat:
         if tools:
             calls = self.plan.pop(0) if self.plan else []
             return {"role": "assistant", "content": "", "tool_calls": calls}
+        if "keys" in schema["properties"]:
+            return {"role": "assistant", "content": json.dumps({"keys": self.selection})}
         self.records = json.loads(messages[-1]["content"])["requested_records"]
         return {"role": "assistant", "content": json.dumps({
             "finding": "The records explain the decision.",
@@ -116,6 +119,8 @@ class StoreTests(unittest.TestCase):
         report = investigate(self.store, SCOPE, "loan-042", 1, chat)
         self.assertEqual(report["rules_examined"], ["loan-term@2", "membership-current@1"])
         self.assertEqual(report["decisive_rules"][0]["rule_id"], "loan-term")
+        self.assertIn("loan-term version 2", report["finding"])
+        self.assertNotIn("membership-current", report["finding"])
         self.assertEqual(report["evidence_ids"], ["loan-request"])
         self.assertEqual(chat.records["get_rules"]["loan-term@2"]["parameters"]["maximum_days"], 5)
         self.assertEqual(self.store.latest("rule", SCOPE, "loan-term"), 3)
@@ -123,17 +128,37 @@ class StoreTests(unittest.TestCase):
     def test_tool_selection_controls_model_context(self):
         self.load_workshop()
         chat = ScriptedChat()
-        chat.plan[1] = [
+        chat.plan[0].extend([
             tool("get_evidence", keys=["some-other-case"]),
             tool("get_evidence", keys=["loan-request"]),
-        ]
+        ])
         investigate(self.store, SCOPE, "loan-042", 1, chat)
         self.assertEqual(list(chat.records["get_evidence"]), ["loan-request"])
+
+    def test_event_bundles_evaluated_rules_without_reading_evidence(self):
+        self.load_workshop()
+        chat = ScriptedChat(evidence=())
+        report = investigate(self.store, SCOPE, "loan-042", 1, chat)
+        self.assertEqual(report["rules_examined"], ["loan-term@2", "membership-current@1"])
+        self.assertNotIn("get_evidence", chat.records)
+        self.assertEqual(set(chat.records["get_event"]["loan-042"]["evidence_ids"]),
+                         {"loan-request", "membership-record"})
+
+    def test_event_lookup_accepts_only_the_supplied_case_metadata(self):
+        self.load_workshop()
+        chat = ScriptedChat()
+        chat.plan[0] = [
+            tool("get_event", incident_id="loan-042", scope=OTHER, revision=1),
+            tool("get_event", incident_id="loan-042", scope=SCOPE, revision=1),
+        ]
+        result = investigate(self.store, SCOPE, "loan-042", 1, chat)
+        self.assertEqual(result["rules_examined"], ["loan-term@2", "membership-current@1"])
+        self.assertEqual(chat.records["get_event"]["loan-042"]["scope"], SCOPE)
 
     def test_model_cannot_cite_unread_evidence(self):
         self.load_workshop()
         chat = ScriptedChat(evidence=("membership-record",))
-        chat.plan[1] = [tool("get_evidence", keys=["loan-request"])]
+        chat.selection = ["loan-request"]
         report = investigate(self.store, SCOPE, "loan-042", 1, chat)
         self.assertEqual(report["outcome"], "needs_evidence")
         self.assertEqual(report["evidence_ids"], [])

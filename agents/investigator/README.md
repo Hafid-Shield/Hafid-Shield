@@ -2,7 +2,7 @@
 
 The Investigator reads cases and rules from Shield. **A rule version** is the exact revision Shield used to make a decision. **A case revision** is a saved snapshot of what was known about a case. New evidence can produce a new snapshot and a new report.
 
-RabbitMQ carries messages. SQLite stores the rule versions, case revisions, and reports on the PC running the Investigator. Ollama runs the Qwen model locally. The model can ask the Investigator to look up the event, its rules, and its evidence. A proposed rule revision is saved in the report for human review.
+RabbitMQ carries messages. SQLite stores the rule versions, case revisions, and reports on the PC running the Investigator. Ollama runs the Qwen model locally. The event lookup includes the exact evaluated rule versions when they fit in the model's input. The model can use smaller rule lookups for larger cases. The model selects evidence record IDs separately. Only the selected evidence contents are sent to it. A proposed rule revision is saved in the report for human review.
 
 ## Open the project on your PC
 
