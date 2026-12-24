@@ -29,8 +29,10 @@ def make_chat(provider, model, ollama_url):
     key = os.environ.get(key_name, "").strip()
     if not key:
         raise ModelError(f"Set {key_name} before running the Investigator with {provider}.")
-    if provider == "groq" and ("gsk_" in key and not key.startswith("gsk_") or any(c.isspace() for c in key)):
-        raise ModelError("Groq key includes a label or spaces. Enter only the key starting with gsk_.")
+    if provider == "groq" and (not key.isascii() or not key.isprintable() or any(c.isspace() for c in key)):
+        raise ModelError("GROQ_API_KEY contains invisible characters or spaces. Paste a fresh key using right-click.")
+    if provider == "groq" and "gsk_" in key and not key.startswith("gsk_"):
+        raise ModelError("Groq key includes a label. Enter only the key starting with gsk_.")
     return HostedChat(provider, url, key, model)
 
 

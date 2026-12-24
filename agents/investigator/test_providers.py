@@ -33,6 +33,13 @@ class ProviderTests(unittest.TestCase):
             make_chat("groq", None, "")
         self.assertNotIn("private", str(err.exception))
 
+    def test_invisible_key_rejected_before_network(self):
+        for key in ("\x16", "gsk_abc\x01xyz", "gsk_abc\u200bxyz", "gsk_abc\x7f"):
+            with self.subTest(), patch.dict(os.environ, {"GROQ_API_KEY": key}, clear=True), patch("providers.urlopen") as send:
+                with self.assertRaisesRegex(ModelError, "invisible"):
+                    make_chat("groq-first", None, "")
+                send.assert_not_called()
+
     def test_default_is_local_and_hosted_requires_its_own_key(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(make_chat("ollama", None, "http://localhost:11434").model, "qwen3:8b")
