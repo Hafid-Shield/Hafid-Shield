@@ -1,3 +1,5 @@
+from io import BytesIO
+from urllib.error import HTTPError
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,21 @@ from storage import ROOT, Store
 
 
 class ProviderTests(unittest.TestCase):
+    def test_bad_request_reports_stage_without_echoing_data(self):
+        for args, stage, data, reason in (
+            ({"tools": []}, "tool lookup", b'{"error":{"code":"tool_use_failed","message":"private"}}', "invalid tool"),
+            ({"schema": {"properties": {"keys": {}}}}, "evidence selection",
+             b'{"error":{"message":"private response_format"}}', "response_format"),
+            ({"schema": {}}, "report", b"private", "Invalid request"),
+        ):
+            with self.subTest(stage=stage), patch.dict(os.environ, {"GROQ_API_KEY": "private"}), patch(
+                "providers.urlopen", side_effect=HTTPError("test", 400, "error", {}, BytesIO(data))
+            ), self.assertRaises(ProviderHTTPError) as caught:
+                make_chat("groq", None, "")([], **args)
+            self.assertIn(stage, str(caught.exception))
+            self.assertIn(reason, str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+
     def test_default_is_local_and_hosted_requires_its_own_key(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(make_chat("ollama", None, "http://localhost:11434").model, "qwen3:8b")
@@ -98,6 +115,9 @@ class ProviderTests(unittest.TestCase):
                     self.assertIn(host, request.full_url)
                     self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
                     body = json.loads(request.data)
+                    if name == "groq" and "response_format" in body:
+                        self.assertEqual(sum(m["role"] == "system" for m in body["messages"]), 1)
+                        self.assertIn("JSON object", body["messages"][0]["content"])
                     if "response_format" in body:
                         self.assertEqual(body["response_format"]["type"], response_format)
                     else:

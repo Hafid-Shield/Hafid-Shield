@@ -32,9 +32,41 @@ def make_chat(provider, model, ollama_url):
     return HostedChat(provider, url, key, model)
 
 
+def rejection_reason(error):
+    # Provider messages can echo case data or generated text. Only log known labels.
+    try:
+        detail = json.loads(error.read(65536))["error"]
+        if not isinstance(detail, dict):
+            return "Invalid request"
+    except (ValueError, TypeError, KeyError, OSError):
+        return "Invalid request"
+    code = detail.get("code")
+    reasons = {
+        "tool_use_failed": "The model generated an invalid tool call",
+        "json_validate_failed": "The model generated invalid JSON",
+        "context_length_exceeded": "The input exceeded the model context limit",
+        "model_decommissioned": "The selected model has been retired",
+        "model_not_found": "The selected model is unavailable",
+        "model_permission_blocked_org": "The organization has disabled this model",
+        "model_permission_blocked_project": "The project has disabled this model",
+    }
+    if isinstance(code, str) and code in reasons:
+        return f"{reasons[code]} ({code})"
+    message = str(detail.get("message", "")).lower()
+    if "failed to call a function" in message:
+        return reasons["tool_use_failed"]
+    if "failed to generate json" in message:
+        return reasons["json_validate_failed"]
+    for field in ("include_reasoning", "reasoning_effort", "response_format", "tool_choice",
+                  "tool_calls", "tools", "messages", "temperature", "model"):
+        if detail.get("param") == field or field in message:
+            return f"Check request field {field}"
+    return "Invalid request"
+
+
 class ProviderHTTPError(ModelError):
-    def __init__(self, provider, status):
-        super().__init__(f"{provider} returned HTTP {status}.")
+    def __init__(self, provider, status, detail=""):
+        super().__init__(f"{provider} returned HTTP {status}." + (f" {detail}" if detail else ""))
         self.status = status
 
 
@@ -112,8 +144,12 @@ class HostedChat:
         if schema is not None:
             if self.provider == "groq":
                 body["response_format"] = {"type": "json_object"}
-                body["messages"].insert(0, {"role": "system", "content":
-                    "Return a JSON object matching this schema: " + json.dumps(schema)})
+                instruction = "Return only a JSON object matching this schema: " + json.dumps(schema)
+                history = body["messages"]
+                if history and history[0]["role"] == "system":
+                    history[0]["content"] += "\n" + instruction
+                else:
+                    history.insert(0, {"role": "system", "content": instruction})
             else:
                 body["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": "investigator_output", "schema": schema, "strict": False,
@@ -125,6 +161,10 @@ class HostedChat:
             with urlopen(request, timeout=120) as response:
                 return read_message(json.load(response))
         except HTTPError as error:
+            if error.code == 400:
+                stage = "tool lookup" if tools is not None else (
+                    "evidence selection" if schema and "keys" in schema.get("properties", {}) else "report")
+                raise ProviderHTTPError(self.provider, 400, f"During {stage}. {rejection_reason(error)}.") from error
             raise ProviderHTTPError(self.provider, error.code) from error
         except (URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as error:
             raise ModelError(f"Could not obtain a valid response from {self.provider}.") from error
